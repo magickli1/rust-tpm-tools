@@ -1,0 +1,42 @@
+# Run rust-tpm-tool command e2e against swtpm (not shipping a simulator).
+name: CLI e2e (swtpm)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  swtpm:
+    name: Check CLI e2e (swtpm)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install swtpm from distro packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y swtpm swtpm-tools tpm2-tools
+          command -v swtpm
+          swtpm --version
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Live CLI command e2e (integration-swtpm)
+        run: cargo test --features integration-swtpm --test command

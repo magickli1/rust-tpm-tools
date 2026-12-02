@@ -1,0 +1,290 @@
+name: Continuous Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  # Keep in sync with package rust-version / pinned CI toolchain.
+  RUST_TOOLCHAIN: "1.92.0"
+
+jobs:
+  fmt:
+    name: Check formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Check Clippy lints
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    name: Check tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build binary and cargo test (offline / default features)
+        run: |
+          cargo build --bin rust-tpm-tool
+          # default = []; --all-features would enable integration-swtpm/mssim without sims.
+          cargo test
+      # Live sims are covered by e2e.yml (integration-swtpm).
+
+  features:
+    name: Check feature powerset
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: cargo hack check --feature-powerset
+        # Only integration-swtpm / integration-mssim (2 flags → 4 combos).
+        run: cargo hack check --feature-powerset
+
+  msrv:
+    name: Check minimum supported rust version (MSRV)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (MSRV / rust-version)
+        run: cargo check --all-targets --all-features
+      - name: cargo test --lib (cheap MSRV smoke)
+        run: cargo test --lib
+
+  doc:
+    name: Check documentation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --doc
+        run: cargo test --doc --all-features
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --all-features
+
+  coverage:
+    name: Check coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Line coverage (fail-under-lines 90)
+        run: cargo llvm-cov --lcov --output-path lcov.info --fail-under-lines 90
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lcov
+          path: lcov.info
+
+  deny:
+    name: Check cargo-deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          manifest-path: Cargo.toml
+      # Advisories + yanked=deny live in deny.toml; no separate cargo-audit job.
+
+  no-tss-linkage:
+    name: Check no forbidden TSS linkage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Reject libtss2 / tss-esapi on enabled resolve graph
+        run: |
+          set -euo pipefail
+          test -f Cargo.toml || { echo "::error::missing Cargo.toml"; exit 1; }
+          test -f Cargo.lock || { echo "::error::missing Cargo.lock"; exit 1; }
+          cargo metadata --format-version 1 --all-features > /tmp/cargo-metadata-all.json
+          cargo metadata --format-version 1 > /tmp/cargo-metadata-default.json
+          python3 - <<'PY'
+          import json, re, sys
+
+          forbidden = re.compile(
+              r"(libtss2|tss-esapi|tss2_esys|tss2_sys|tss2_mu|tss2_tcti)",
+              re.I,
+          )
+
+          def pkg_name(pkg_id: str) -> str:
+              return pkg_id.split(" ", 1)[0]
+
+          def scan(path: str, label: str) -> list[str]:
+              with open(path, encoding="utf-8") as f:
+                  meta = json.load(f)
+              resolve = meta.get("resolve") or {}
+              nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+              roots = set(meta.get("workspace_members") or [])
+              seen = set()
+              stack = list(roots)
+              bad = []
+              while stack:
+                  pid = stack.pop()
+                  if pid in seen:
+                      continue
+                  seen.add(pid)
+                  name = pkg_name(pid)
+                  if forbidden.search(name):
+                      bad.append(f"{label}:enabled-package:{name}")
+                  node = nodes.get(pid) or {}
+                  for dep in node.get("deps", []):
+                      dep_pkg = dep.get("pkg")
+                      dep_name = dep.get("name") or pkg_name(dep_pkg or "")
+                      if forbidden.search(dep_name) or (
+                          dep_pkg and forbidden.search(pkg_name(dep_pkg))
+                      ):
+                          bad.append(
+                              f"{label}:{pkg_name(pid)} -> {dep_name}"
+                          )
+                      if dep_pkg:
+                          stack.append(dep_pkg)
+              return bad
+
+          bad = scan("/tmp/cargo-metadata-default.json", "default-features")
+          bad += scan("/tmp/cargo-metadata-all.json", "all-features")
+          seen_msg = set()
+          uniq = []
+          for b in bad:
+              if b not in seen_msg:
+                  seen_msg.add(b)
+                  uniq.append(b)
+          if uniq:
+              for b in uniq:
+                  print(f"::error::Forbidden TPM2-TSS / tss-esapi dependency: {b}")
+              sys.exit(1)
+          print(
+              "No forbidden TSS names on enabled resolve.nodes "
+              "(default-features and all-features)"
+          )
+          PY
+
+      - name: Hard-check ELF NEEDED for libtss2
+        run: |
+          set -euo pipefail
+          cargo build --all-targets
+          python3 - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          # Only dynamic linkage (DT_NEEDED / ldd). Do not byte-scan .rlib/.rmeta:
+          # our own docs mention libtss2 rejection and would false-positive.
+          needed = re.compile(
+              rb"\b(?:libtss2(?:[-_][\w.]+)?\.so(?:\.\d+)*|tss2_(?:esys|sys|mu|tcti)[^\s]*|tss-esapi)\b",
+              re.I,
+          )
+          root = Path("target")
+          if not root.exists():
+              print("::error::missing target/ after cargo build")
+              sys.exit(1)
+
+          def is_elf(path: Path) -> bool:
+              try:
+                  with path.open("rb") as f:
+                      return f.read(4) == b"\x7fELF"
+              except OSError:
+                  return False
+
+          bad = []
+          for path in root.rglob("*"):
+              if not path.is_file() or not is_elf(path):
+                  continue
+              if path.suffix in {".o", ".a", ".rlib", ".rmeta", ".d"}:
+                  continue
+              name = path.name
+              if not (
+                  "rust_tpm" in name
+                  or "rust-tpm" in name
+                  or name.startswith("tpm")
+              ):
+                  continue
+              try:
+                  out = subprocess.run(
+                      ["readelf", "-d", str(path)],
+                      capture_output=True,
+                      check=False,
+                  )
+              except FileNotFoundError:
+                  print("::error::readelf missing; cannot verify DT_NEEDED")
+                  sys.exit(1)
+              blob = out.stdout + out.stderr
+              if b"NEEDED" not in blob and out.returncode != 0:
+                  continue
+              if needed.search(blob):
+                  bad.append(f"DT_NEEDED:{path}")
+                  continue
+              try:
+                  ldd = subprocess.run(
+                      ["ldd", str(path)],
+                      capture_output=True,
+                      check=False,
+                  )
+                  if needed.search(ldd.stdout + ldd.stderr):
+                      bad.append(f"ldd:{path}")
+              except FileNotFoundError:
+                  pass
+          if bad:
+              for b in bad:
+                  print(f"::error::Forbidden TSS dynamic linkage: {b}")
+              sys.exit(1)
+          print("No libtss2* DT_NEEDED / ldd entries on rust-tpm-tools ELF products")
+          PY

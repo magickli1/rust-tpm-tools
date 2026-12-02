@@ -1,0 +1,82 @@
+//! End-to-end `rust-tpm-tool` command tests.
+//!
+//! One module per CLI command (file stem = argv token / `word_word` for
+//! multi-word leaves). Shared helpers live in `common/`. Live swtpm coverage
+//! stays ignored unless `--features integration-swtpm` or `RUST_TPM_E2E_SWTPM=1`.
+
+mod common;
+
+mod acgetcapability;
+mod acsend;
+mod activatecredential;
+mod actsettimeout;
+mod cert_ek_nv_delete;
+mod cert_ek_nv_read;
+mod cert_ek_nv_write;
+mod cert_iak_nv_delete;
+mod cert_idevid_nv_delete;
+mod cert_parse;
+mod cert_verify;
+mod certify;
+mod clear;
+mod completion;
+mod create;
+mod createak;
+mod createek;
+mod createprimary;
+mod dictionaryattacklockreset;
+mod duplicate;
+mod encryptdecrypt;
+mod encryptdecrypt2;
+mod eventlog;
+mod evictcontrol;
+mod fieldupgradedata;
+mod fieldupgradestart;
+mod firmwareread;
+mod flushcontext;
+mod getcap;
+mod getcommandauditdigest;
+mod getrandom;
+mod getsessionauditdigest;
+mod hash;
+mod hierarchycontrol;
+mod hmac;
+mod import;
+mod key_ek_prepare;
+mod key_ek_unpersist;
+mod key_iak_unpersist;
+mod key_idevid_unpersist;
+mod load;
+mod loadexternal;
+mod makecredential;
+mod nvdefine;
+mod nvread;
+mod nvundefine;
+mod nvwrite;
+mod pcrevent;
+mod pcrextend;
+mod pcrread;
+mod pcrreset;
+mod policyauthvalue;
+mod policycphash;
+mod policypcr;
+mod ppcommands;
+mod quote;
+mod rcdecode;
+mod readclock;
+mod readpublic;
+mod rewrap;
+mod rsaencrypt;
+mod secret_pcr_seal;
+mod secret_pcr_unseal;
+mod secret_seal;
+mod secret_unseal;
+mod selftest;
+mod setcommandcodeauditstatus;
+mod shutdown;
+mod sign;
+mod startauthsession;
+mod startup;
+mod stirrandom;
+mod unseal;
+mod verifysignature;
